@@ -76,8 +76,9 @@ use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
     Action, Anchor, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, ClipboardItem,
-    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels, Subscription,
-    Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
+    Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels,
+    PlatformDisplay, Subscription, Task, TaskExt, WeakEntity, WindowHandle, prelude::*,
+    pulsating_between,
 };
 use language::LanguageRegistry;
 use language_model::LanguageModelRegistry;
@@ -89,7 +90,7 @@ use search::{BufferSearchBar, buffer_search::Deploy as DeployBufferSearch};
 use terminal::Event as TerminalEvent;
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
-use terminal_view::TerminalView;
+use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
@@ -98,8 +99,9 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
-    ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
+    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, Pane, PathList,
+    SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
+    WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
@@ -748,7 +750,7 @@ pub fn init(cx: &mut App) {
                         let source = AgentContextSource::from_focused(workspace, window, cx);
                         let source = source.or_else(|| {
                             let cached = agent_panel.read(cx).last_context_source.clone()?;
-                            cached.exists(workspace, cx).then_some(cached)
+                            cached.is_valid(workspace, cx).then_some(cached)
                         });
                         let source =
                             source.or_else(|| AgentContextSource::from_active(workspace, cx));
@@ -1261,6 +1263,10 @@ pub struct AgentPanel {
     _settings_subscription: Subscription,
     retained_thread_subscriptions: HashMap<ThreadId, Subscription>,
     last_context_source: Option<AgentContextSource>,
+    last_active_item_id: Option<EntityId>,
+    _workspace_subscription: Option<Subscription>,
+    pane_focus_subscriptions: HashMap<EntityId, Subscription>,
+    _terminal_panel_focus_subscription: Option<Subscription>,
 
     is_active: bool,
 }
@@ -1568,13 +1574,32 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
         let language_registry = project.read(cx).languages().clone();
         let client = workspace.client().clone();
         let workspace_id = workspace.database_id();
+        let focus_handle = cx.focus_handle();
+        let last_context_source = AgentContextSource::from_focused_excluding_agent_panel(
+            workspace,
+            Some(&focus_handle),
+            window,
+            cx,
+        );
+        let last_active_item_id = workspace.active_item(cx).map(|item| item.item_id());
+        let workspace_subscription = workspace.weak_handle().upgrade().map(|workspace_entity| {
+            cx.subscribe_in(
+                &workspace_entity,
+                window,
+                |this, workspace, event, window, cx| {
+                    this.handle_workspace_event(workspace, event, window, cx);
+                },
+            )
+        });
+        let workspace_panes: Vec<Entity<Pane>> = workspace.panes().to_vec();
+        let existing_terminal_panel = workspace.panel::<TerminalPanel>(cx);
         let workspace = workspace.weak_handle();
 
         let context_server_registry =
@@ -1644,7 +1669,7 @@ impl AgentPanel {
         })
         .detach();
 
-        let panel = Self {
+        let mut panel = Self {
             workspace_id,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
@@ -1654,7 +1679,7 @@ impl AgentPanel {
             fs: fs.clone(),
             language_registry,
             connection_store,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             context_server_registry,
             draft_thread: None,
             persist_selected_agent_task: Task::ready(()),
@@ -1682,12 +1707,119 @@ impl AgentPanel {
             _thread_metadata_store_subscription,
             _settings_subscription,
             retained_thread_subscriptions: HashMap::default(),
-            last_context_source: None,
+            last_context_source,
+            last_active_item_id,
+            _workspace_subscription: workspace_subscription,
+            pane_focus_subscriptions: HashMap::default(),
+            _terminal_panel_focus_subscription: None,
             is_active: false,
         };
 
+        for pane in &workspace_panes {
+            panel.observe_pane_focus(pane, window, cx);
+        }
+        if let Some(terminal_panel) = existing_terminal_panel {
+            panel.observe_terminal_panel_focus(&terminal_panel, window, cx);
+        }
+
         panel.ensure_native_agent_connection(cx);
         panel
+    }
+
+    fn handle_workspace_event(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        event: &workspace::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            workspace::Event::PaneAdded(pane) => {
+                self.observe_pane_focus(pane, window, cx);
+            }
+            workspace::Event::PaneRemoved => {
+                let live_pane_ids: HashSet<EntityId> = workspace
+                    .read(cx)
+                    .panes()
+                    .iter()
+                    .map(|pane| pane.entity_id())
+                    .collect();
+                self.pane_focus_subscriptions
+                    .retain(|pane_id, _| live_pane_ids.contains(pane_id));
+            }
+            workspace::Event::PanelAdded(panel) => {
+                if let Ok(terminal_panel) = panel.clone().downcast::<TerminalPanel>() {
+                    self.observe_terminal_panel_focus(&terminal_panel, window, cx);
+                }
+            }
+            workspace::Event::ActiveItemChanged => {
+                self.handle_active_item_changed(workspace, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn observe_pane_focus(
+        &mut self,
+        pane: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_id = pane.entity_id();
+        if self.pane_focus_subscriptions.contains_key(&pane_id) {
+            return;
+        }
+        let focus_handle = pane.focus_handle(cx);
+        let weak_pane = pane.downgrade();
+        let subscription = cx.on_focus_in(&focus_handle, window, move |this, _window, cx| {
+            let Some(pane) = weak_pane.upgrade() else {
+                return;
+            };
+            this.last_context_source = AgentContextSource::from_pane(&pane, cx);
+            this.last_active_item_id = pane.read(cx).active_item().map(|item| item.item_id());
+        });
+        self.pane_focus_subscriptions.insert(pane_id, subscription);
+    }
+
+    fn observe_terminal_panel_focus(
+        &mut self,
+        terminal_panel: &Entity<TerminalPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_handle = terminal_panel.focus_handle(cx);
+        self._terminal_panel_focus_subscription =
+            Some(
+                cx.on_focus_in(&focus_handle, window, move |this, _window, _cx| {
+                    this.last_context_source = Some(AgentContextSource::TerminalPanel);
+                }),
+            );
+    }
+
+    fn handle_active_item_changed(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        window: &Window,
+        cx: &App,
+    ) {
+        let workspace_ref = workspace.read(cx);
+        let current_active_item_id = workspace_ref.active_item(cx).map(|item| item.item_id());
+        let active_item_changed = current_active_item_id != self.last_active_item_id;
+        self.last_active_item_id = current_active_item_id;
+
+        if let Some(focused_source) = AgentContextSource::from_focused_excluding_agent_panel(
+            workspace_ref,
+            Some(&self.focus_handle),
+            window,
+            cx,
+        ) {
+            self.last_context_source = Some(focused_source);
+            return;
+        }
+
+        if active_item_changed {
+            self.last_context_source = AgentContextSource::from_active_item(workspace_ref, cx);
+        }
     }
 
     pub fn toggle_focus(
@@ -9880,6 +10012,291 @@ mod tests {
         // Lines are 1-based and inclusive; the path is presented as
         // `<rel-path>:<start>-<end>`, with a trailing space.
         assert_eq!(pasted, "file.rs:2-3 ");
+    }
+
+    #[gpui::test]
+    async fn test_add_selection_from_agent_panel_uses_active_editor_over_cached_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let (workspace, project, conversation) = panel.read_with(&cx, |panel, _cx| {
+            (
+                panel.workspace.upgrade().expect("workspace must exist"),
+                panel.project.clone(),
+                panel
+                    .active_conversation_view()
+                    .cloned()
+                    .expect("conversation must exist"),
+            )
+        });
+        let message_editor = conversation.read_with(&cx, |view, cx| {
+            view.active_thread()
+                .expect("thread must be ready")
+                .read(cx)
+                .message_editor
+                .clone()
+        });
+
+        let buffer_a = project.update(&mut cx, |project, cx| {
+            project.create_local_buffer("alpha one\nalpha two\n", None, false, cx)
+        });
+        let buffer_b = project.update(&mut cx, |project, cx| {
+            project.create_local_buffer("beta one\nbeta two\n", None, false, cx)
+        });
+        let buffer_c = project.update(&mut cx, |project, cx| {
+            project.create_local_buffer("gamma one\ngamma two\n", None, false, cx)
+        });
+
+        let (editor_a, editor_b) = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let editor_a =
+                cx.new(|cx| Editor::for_buffer(buffer_a, Some(project.clone()), window, cx));
+            let editor_b =
+                cx.new(|cx| Editor::for_buffer(buffer_b, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor_a.clone()), None, true, window, cx);
+            workspace.add_item_to_active_pane(Box::new(editor_b.clone()), None, true, window, cx);
+            workspace.activate_item(&editor_a, true, true, window, cx);
+            (editor_a, editor_b)
+        });
+        editor_a.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([text::Point::new(0, 0)..text::Point::new(0, 9)]);
+            });
+        });
+        cx.focus(&editor_a);
+        cx.run_until_parked();
+
+        // Populate `last_context_source` from `editor_a`.
+        workspace.update_in(&mut cx, |_, window, cx| {
+            window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // Switch to `editor_b` (keeping `editor_a` open in a background tab),
+        // select text in `editor_b`, then move focus into the Agent Panel before
+        // invoking `AddSelectionToThread`.
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.activate_item(&editor_b, true, true, window, cx);
+        });
+        editor_b.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([text::Point::new(1, 0)..text::Point::new(1, 8)]);
+            });
+        });
+        cx.focus(&editor_b);
+        cx.run_until_parked();
+
+        cx.focus(&message_editor);
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |_, window, cx| {
+            window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // Also test switching to a second split pane (`editor_c`) and moving focus
+        // back to the Agent Panel before invoking `AddSelectionToThread`.
+        let editor_c = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let pane_a = workspace.active_pane().clone();
+            let pane_c = workspace.split_pane(pane_a, workspace::SplitDirection::Right, window, cx);
+            let editor_c =
+                cx.new(|cx| Editor::for_buffer(buffer_c, Some(project.clone()), window, cx));
+            pane_c.update(cx, |pane, cx| {
+                pane.add_item(Box::new(editor_c.clone()), true, true, None, window, cx);
+            });
+            editor_c
+        });
+        editor_c.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([text::Point::new(0, 0)..text::Point::new(0, 9)]);
+            });
+        });
+        cx.focus(&editor_c);
+        cx.run_until_parked();
+
+        cx.focus(&message_editor);
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |_, window, cx| {
+            window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let (contents, _) = message_editor
+            .update(&mut cx, |editor, cx| editor.contents(true, cx))
+            .await
+            .expect("selections must resolve");
+        let selections = contents
+            .iter()
+            .filter_map(|block| match block {
+                acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(content) => {
+                        Some(content.text.as_str())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(selections, ["alpha one", "beta two", "gamma one"]);
+    }
+
+    #[gpui::test]
+    async fn test_add_selection_from_agent_panel_tracks_focus_between_terminal_panel_and_editor(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            terminal_view::init(cx);
+        });
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let (workspace, project, conversation) = panel.read_with(&cx, |panel, _cx| {
+            (
+                panel.workspace.upgrade().expect("workspace must exist"),
+                panel.project.clone(),
+                panel
+                    .active_conversation_view()
+                    .cloned()
+                    .expect("conversation must exist"),
+            )
+        });
+        let message_editor = conversation.read_with(&cx, |view, cx| {
+            view.active_thread()
+                .expect("thread must be ready")
+                .read(cx)
+                .message_editor
+                .clone()
+        });
+
+        let terminal_panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let terminal_panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+            workspace.add_panel(terminal_panel.clone(), window, cx);
+            terminal_panel
+        });
+        let terminal = cx.update(|_window, cx| {
+            cx.new(|cx| {
+                terminal::TerminalBuilder::new_display_only(
+                    terminal::terminal_settings::CursorShape::default(),
+                    terminal::terminal_settings::AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    util::paths::PathStyle::local(),
+                )
+                .subscribe(cx)
+            })
+        });
+        let terminal_view = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let terminal_view = cx.new(|cx| {
+                TerminalView::new(
+                    terminal.clone(),
+                    workspace.weak_handle(),
+                    workspace.database_id(),
+                    project.downgrade(),
+                    window,
+                    cx,
+                )
+            });
+            terminal_panel.update(cx, |terminal_panel, cx| {
+                terminal_panel.panes()[0].update(cx, |pane, cx| {
+                    pane.add_item(
+                        Box::new(terminal_view.clone()),
+                        true,
+                        true,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+            });
+            workspace.open_panel::<TerminalPanel>(window, cx);
+            terminal_view
+        });
+        cx.run_until_parked();
+
+        // Populate and select terminal content after initial layout/resize so the
+        // first render does not clear the selection.
+        terminal.update_in(&mut cx, |terminal, window, cx| {
+            terminal.write_output(b"terminal line", cx);
+            terminal.select_all();
+            terminal.sync(terminal::MouseInputMode::LocalSelection, window, cx);
+        });
+        cx.run_until_parked();
+        terminal_panel.read_with(&cx, |terminal_panel, cx| {
+            let selections: Vec<String> = terminal_panel
+                .terminal_selections(cx)
+                .into_iter()
+                .map(|text| text.trim().to_string())
+                .collect();
+            assert_eq!(selections, vec!["terminal line".to_string()]);
+        });
+
+        let buffer = project.update(&mut cx, |project, cx| {
+            project.create_local_buffer("editor line one\neditor line two\n", None, false, cx)
+        });
+        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([text::Point::new(1, 0)..text::Point::new(1, 15)]);
+            });
+        });
+
+        // 1. Focus the bottom TerminalPanel and add its selection to the thread,
+        // caching `TerminalPanel` as `last_context_source`.
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<TerminalPanel>(window, cx);
+        });
+        cx.focus(&terminal_view);
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |_, window, cx| {
+            window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // 2. Focus the already-active center editor (no ActiveItemChanged fires),
+        // then move focus to the Agent Panel before dispatching `AddSelectionToThread`.
+        cx.focus(&editor);
+        cx.run_until_parked();
+        cx.focus(&message_editor);
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |_, window, cx| {
+            window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // 3. Focus the bottom TerminalPanel without dispatching `AddSelectionToThread`,
+        // then move focus to the Agent Panel and dispatch `AddSelectionToThread`.
+        cx.focus(&terminal_view);
+        cx.run_until_parked();
+        cx.focus(&message_editor);
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |_, window, cx| {
+            window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let (contents, _) = message_editor
+            .update(&mut cx, |editor, cx| editor.contents(true, cx))
+            .await
+            .expect("selections must resolve");
+        let selections = contents
+            .iter()
+            .filter_map(|block| match block {
+                acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(content) => {
+                        Some(content.text.trim())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selections,
+            ["terminal line", "editor line two", "terminal line"]
+        );
     }
 
     async fn setup_panel(cx: &mut TestAppContext) -> (Entity<AgentPanel>, VisualTestContext) {
