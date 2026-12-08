@@ -13,7 +13,8 @@ use editor::{CompletionProvider, Editor, code_context_menus::COMPLETION_MENU_MAX
 use futures::FutureExt as _;
 use fuzzy::{PathMatch, StringMatch, StringMatchCandidate};
 use gpui::{
-    App, BackgroundExecutor, Entity, Focusable, Hsla, SharedString, Task, WeakEntity, Window,
+    App, BackgroundExecutor, Entity, FocusHandle, Focusable, Hsla, SharedString, Task, WeakEntity,
+    Window,
 };
 use language::{Buffer, CodeLabel, CodeLabelBuilder, HighlightId};
 use lsp::CompletionContext;
@@ -36,7 +37,7 @@ use util::ResultExt as _;
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use util::truncate_and_remove_front;
-use workspace::Workspace;
+use workspace::{ItemHandle, Pane, Workspace};
 
 use crate::AgentPanel;
 use crate::mention_set::MentionSet;
@@ -81,8 +82,27 @@ impl AgentContextSource {
     }
 
     pub(crate) fn from_focused(workspace: &Workspace, window: &Window, cx: &App) -> Option<Self> {
-        if let Some(agent_panel) = workspace.panel::<AgentPanel>(cx)
-            && agent_panel.focus_handle(cx).contains_focused(window, cx)
+        let agent_panel_focus_handle = workspace
+            .panel::<AgentPanel>(cx)
+            .map(|panel| panel.focus_handle(cx));
+        Self::from_focused_excluding_agent_panel(
+            workspace,
+            agent_panel_focus_handle.as_ref(),
+            window,
+            cx,
+        )
+    }
+
+    /// Resolves the focused context source without reading the `AgentPanel` entity,
+    /// avoiding a reentrant lease when called from inside an `AgentPanel` update.
+    pub(crate) fn from_focused_excluding_agent_panel(
+        workspace: &Workspace,
+        agent_panel_focus_handle: Option<&FocusHandle>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Self> {
+        if agent_panel_focus_handle
+            .is_some_and(|focus_handle| focus_handle.contains_focused(window, cx))
         {
             return None;
         }
@@ -108,13 +128,29 @@ impl AgentContextSource {
         None
     }
 
+    fn from_item(item: &dyn ItemHandle, cx: &App) -> Option<Self> {
+        if let Some(editor) = item.act_as::<Editor>(cx) {
+            Some(Self::Editor(editor.downgrade()))
+        } else if let Some(terminal_view) = item.act_as::<TerminalView>(cx) {
+            Some(Self::TerminalView(terminal_view.downgrade()))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn from_pane(pane: &Entity<Pane>, cx: &App) -> Option<Self> {
+        let active_item = pane.read(cx).active_item()?;
+        Self::from_item(active_item.as_ref(), cx)
+    }
+
+    pub(crate) fn from_active_item(workspace: &Workspace, cx: &App) -> Option<Self> {
+        let active_item = workspace.active_item(cx)?;
+        Self::from_item(active_item.as_ref(), cx)
+    }
+
     pub(crate) fn from_active(workspace: &Workspace, cx: &App) -> Option<Self> {
-        if let Some(active_item) = workspace.active_item(cx) {
-            if let Some(editor) = active_item.act_as::<Editor>(cx) {
-                return Some(Self::Editor(editor.downgrade()));
-            } else if let Some(terminal_view) = active_item.act_as::<TerminalView>(cx) {
-                return Some(Self::TerminalView(terminal_view.downgrade()));
-            }
+        if let Some(source) = Self::from_active_item(workspace, cx) {
+            return Some(source);
         }
         if terminal_panel_dock_is_open(workspace, cx) {
             return Some(Self::TerminalPanel);
@@ -122,10 +158,26 @@ impl AgentContextSource {
         None
     }
 
-    pub(crate) fn exists(&self, workspace: &Workspace, cx: &App) -> bool {
+    pub(crate) fn is_valid(&self, workspace: &Workspace, cx: &App) -> bool {
         match self {
-            Self::Editor(handle) => handle.upgrade().is_some(),
-            Self::TerminalView(handle) => handle.upgrade().is_some(),
+            Self::Editor(handle) => {
+                let Some(editor) = handle.upgrade() else {
+                    return false;
+                };
+                workspace
+                    .active_item(cx)
+                    .and_then(|item| item.act_as::<Editor>(cx))
+                    .is_some_and(|active_editor| active_editor == editor)
+            }
+            Self::TerminalView(handle) => {
+                let Some(terminal_view) = handle.upgrade() else {
+                    return false;
+                };
+                workspace
+                    .active_item(cx)
+                    .and_then(|item| item.act_as::<TerminalView>(cx))
+                    .is_some_and(|active_terminal| active_terminal == terminal_view)
+            }
             Self::TerminalPanel => terminal_panel_dock_is_open(workspace, cx),
         }
     }
