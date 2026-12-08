@@ -73,14 +73,23 @@ impl ActiveAcpConnection {
         Vec<AcpDebugMessage>,
         async_channel::Receiver<AcpDebugMessage>,
     )> {
-        if let Some(connection) = self.connection.clone().downcast::<AcpConnection>() {
-            Some(connection.subscribe_debug_messages())
-        } else {
-            self.connection
-                .clone()
-                .downcast::<AcpV2Connection>()
-                .map(|connection| connection.subscribe_debug_messages())
-        }
+        subscribe_debug_messages(&self.connection)
+    }
+}
+
+pub(crate) fn subscribe_debug_messages(
+    connection: &Rc<dyn AgentConnection>,
+) -> Option<(
+    Vec<AcpDebugMessage>,
+    async_channel::Receiver<AcpDebugMessage>,
+)> {
+    if let Some(connection) = connection.clone().downcast::<AcpConnection>() {
+        Some(connection.subscribe_debug_messages())
+    } else {
+        connection
+            .clone()
+            .downcast::<AcpV2Connection>()
+            .map(|connection| connection.subscribe_debug_messages())
     }
 }
 

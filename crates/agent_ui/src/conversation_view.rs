@@ -10,8 +10,12 @@ use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
 use agent::{NativeAgentServer, NoModelConfiguredError, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
 #[cfg(test)]
+use agent_servers::AcpDebugMessageDirection;
+#[cfg(test)]
 use agent_servers::AgentServerDelegate;
-use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
+use agent_servers::{
+    AcpDebugMessage, AcpDebugMessageContent, AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID,
+};
 use agent_settings::{AgentProfileId, AgentSettings};
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
@@ -59,10 +63,10 @@ use terminal_view::terminal_panel::TerminalPanel;
 use text::Anchor;
 use theme_settings::{AgentBufferFontSize, AgentUiFontSize};
 use ui::{
-    Callout, CircularProgress, CommonAnimationExt, ContextMenu, ContextMenuEntry, CopyButton,
-    DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor, IconDecoration, IconDecorationKind,
-    KeyBinding, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, WithScrollbar, prelude::*,
-    right_click_menu,
+    ButtonLink, Callout, CircularProgress, CommonAnimationExt, ContextMenu, ContextMenuEntry,
+    CopyButton, DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor, IconDecoration,
+    IconDecorationKind, KeyBinding, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip,
+    WithScrollbar, prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, defer,
@@ -81,7 +85,7 @@ use super::entry_view_state::EntryViewState;
 use crate::ModeSelector;
 use crate::ModelSelectorPopover;
 use crate::agent_connection_store::{
-    AgentConnectedState, AgentConnectionEntryEvent, AgentConnectionStore,
+    AgentConnectedState, AgentConnectionEntryEvent, AgentConnectionStore, subscribe_debug_messages,
 };
 use crate::agent_diff::AgentDiff;
 use crate::completion_provider::{AgentContextSelection, AvailableSkill};
@@ -832,6 +836,7 @@ pub struct ConversationView {
     notification_for_action: bool,
     notification_subscriptions: Vec<Subscription>,
     auth_task: Option<Task<()>>,
+    auth_url_task: Option<Task<()>>,
     loading_status: Option<SharedString>,
     /// When settings change, use this to see if the theme has changed (which
     /// causes mermaid diagrams to re-render).
@@ -995,7 +1000,23 @@ enum AuthState {
     Unauthenticated {
         description: Option<Entity<Markdown>>,
         pending_auth_method: Option<acp_v2::AuthMethodId>,
+        sign_in_url: Option<SharedString>,
     },
+}
+
+fn authentication_url(message: &AcpDebugMessage) -> Option<SharedString> {
+    let AcpDebugMessageContent::Stderr { line } = &message.message else {
+        return None;
+    };
+
+    line.split_whitespace().find_map(|part| {
+        let start = part.find("https://").or_else(|| part.find("http://"))?;
+        let candidate = part[start..].trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+        url::Url::parse(candidate)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .map(|_| candidate.into())
+    })
 }
 
 impl AuthState {
@@ -1174,6 +1195,7 @@ impl ConversationView {
             notification_for_action: false,
             notification_subscriptions: Vec::new(),
             auth_task: None,
+            auth_url_task: None,
             loading_status: None,
             last_theme_id: Some(cx.theme().id.clone()),
             draft_prompt_persist_task: None,
@@ -1885,6 +1907,7 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let auth_url_task = Self::watch_authentication_urls(&this, &connection, cx);
         this.update(cx, |this, cx| {
             let description = err
                 .description
@@ -1892,7 +1915,9 @@ impl ConversationView {
             let auth_state = AuthState::Unauthenticated {
                 pending_auth_method: None,
                 description,
+                sign_in_url: None,
             };
+            this.auth_url_task = auth_url_task;
             if let Some(connected) = this.as_connected_mut() {
                 connected.auth_state = auth_state;
                 if let Some(view) = connected.active_view() {
@@ -1940,6 +1965,44 @@ impl ConversationView {
             cx.notify();
         })
         .ok();
+    }
+
+    fn watch_authentication_urls(
+        this: &WeakEntity<Self>,
+        connection: &Rc<dyn AgentConnection>,
+        cx: &App,
+    ) -> Option<Task<()>> {
+        let (_, receiver) = subscribe_debug_messages(connection)?;
+        let this = this.clone();
+        Some(cx.spawn(async move |cx| {
+            while let Ok(message) = receiver.recv().await {
+                let Some(url) = authentication_url(&message) else {
+                    continue;
+                };
+                let updated = this.update(cx, |this, cx| {
+                    let Some(connected) = this.as_connected_mut() else {
+                        return false;
+                    };
+                    let AuthState::Unauthenticated {
+                        pending_auth_method,
+                        sign_in_url,
+                        ..
+                    } = &mut connected.auth_state
+                    else {
+                        return false;
+                    };
+                    if pending_auth_method.is_none() {
+                        return false;
+                    }
+                    *sign_in_url = Some(url);
+                    cx.notify();
+                    true
+                });
+                if !matches!(updated, Ok(true)) {
+                    break;
+                }
+            }
+        }))
     }
 
     fn handle_load_error(&mut self, err: LoadError, window: &mut Window, cx: &mut Context<Self>) {
@@ -2520,6 +2583,7 @@ impl ConversationView {
 
         let AuthState::Unauthenticated {
             pending_auth_method,
+            sign_in_url,
             ..
         } = &mut connected.auth_state
         else {
@@ -2527,6 +2591,7 @@ impl ConversationView {
         };
 
         let agent_telemetry_id = connection.telemetry_id();
+        sign_in_url.take();
 
         if let Some(login_task) = connection.terminal_auth_task(&method, cx) {
             pending_auth_method.replace(method.clone());
@@ -2613,6 +2678,7 @@ impl ConversationView {
     }
 
     fn authentication_failed(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        self.auth_url_task.take();
         self.cancel_request_elicitations(cx);
         let message = ProtocolErrorInfo::from_error(&error)
             .map(|info| info.message.to_owned())
@@ -2622,11 +2688,13 @@ impl ConversationView {
                 AuthState::Unauthenticated {
                     pending_auth_method,
                     description,
+                    sign_in_url,
                 },
             ..
         }) = self.as_connected_mut()
         {
             pending_auth_method.take();
+            sign_in_url.take();
             *description = Some(cx.new(|cx| {
                 Markdown::new(
                     format!("Sign-in did not complete: {message}").into(),
@@ -2644,6 +2712,7 @@ impl ConversationView {
     }
 
     fn authentication_succeeded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auth_url_task.take();
         if let Some(connected) = self.as_connected_mut() {
             connected.connection.refresh_auth_status(cx);
             if let Some(deferred) = &mut connected.deferred_start {
@@ -2911,6 +2980,7 @@ impl ConversationView {
         connection: &Rc<dyn AgentConnection>,
         description: Option<&Entity<Markdown>>,
         pending_auth_method: Option<&acp_v2::AuthMethodId>,
+        sign_in_url: Option<&SharedString>,
         window: &mut Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -2965,8 +3035,18 @@ impl ConversationView {
             )
         };
 
+        let sign_in_link = |url: &SharedString| {
+            h_flex()
+                .gap_2()
+                .child(ButtonLink::new("Open sign-in link", url.as_ref()))
+                .child(
+                    CopyButton::new("copy-sign-in-link", url.clone())
+                        .tooltip_label("Copy sign-in link"),
+                )
+        };
+
         if pending_auth_method.is_some() {
-            return Callout::new()
+            let mut callout = Callout::new()
                 .icon(IconName::Info)
                 .title(format!("Authenticating to {}…", agent_display_name))
                 .actions_slot(
@@ -2975,8 +3055,11 @@ impl ConversationView {
                         .color(Color::Muted)
                         .with_rotate_animation(2)
                         .into_any_element(),
-                )
-                .into_any_element();
+                );
+            if let Some(url) = sign_in_url {
+                callout = callout.description_slot(sign_in_link(url));
+            }
+            return callout.into_any_element();
         }
 
         Callout::new()
@@ -3007,7 +3090,8 @@ impl ConversationView {
                     })
                     .when(auth_methods.len() > 1, |this| {
                         this.gap_1().child(auth_buttons())
-                    }),
+                    })
+                    .when_some(sign_in_url, |this, url| this.child(sign_in_link(url))),
             )
             .into_any_element()
     }
@@ -3953,6 +4037,7 @@ impl ConversationView {
                             connected.auth_state = AuthState::Unauthenticated {
                                 description: None,
                                 pending_auth_method: None,
+                                sign_in_url: None,
                             };
                             cx.emit(StateChange);
                             if let Some(view) = connected.active_view()
@@ -4102,6 +4187,7 @@ impl Render for ConversationView {
                     AuthState::Unauthenticated {
                         description,
                         pending_auth_method,
+                        sign_in_url,
                     },
                 ..
             }) => v_flex()
@@ -4112,6 +4198,7 @@ impl Render for ConversationView {
                     connection,
                     description.as_ref(),
                     pending_auth_method.as_ref(),
+                    sign_in_url.as_ref(),
                     window,
                     cx,
                 ))
@@ -4440,6 +4527,35 @@ pub(crate) mod tests {
     use crate::thread_metadata_store::ThreadMetadataStore;
 
     use super::*;
+
+    #[test]
+    fn extracts_authentication_url_from_agent_stderr() {
+        let message = AcpDebugMessage {
+            direction: AcpDebugMessageDirection::Stderr,
+            message: AcpDebugMessageContent::Stderr {
+                line: Arc::from(
+                    "Open the following link to authenticate: https://accounts.example.test/oauth?state=abc.",
+                ),
+            },
+        };
+
+        assert_eq!(
+            authentication_url(&message).as_deref(),
+            Some("https://accounts.example.test/oauth?state=abc")
+        );
+    }
+
+    #[test]
+    fn ignores_non_url_agent_stderr() {
+        let message = AcpDebugMessage {
+            direction: AcpDebugMessageDirection::Stderr,
+            message: AcpDebugMessageContent::Stderr {
+                line: Arc::from("Authentication failed"),
+            },
+        };
+
+        assert!(authentication_url(&message).is_none());
+    }
 
     #[test]
     fn test_thread_error_protocol_codes_preserve_context_and_data() {
@@ -9523,6 +9639,7 @@ pub(crate) mod tests {
             let AuthState::Unauthenticated {
                 description,
                 pending_auth_method,
+                ..
             } = &connected.auth_state
             else {
                 panic!("Auth state should be Unauthenticated");
